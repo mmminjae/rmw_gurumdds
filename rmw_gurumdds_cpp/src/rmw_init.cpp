@@ -77,7 +77,7 @@ rmw_init_options_copy(const rmw_init_options_t * src, rmw_init_options_t * dst)
   }
 
   rmw_ret_t ret =
-    rmw_security_options_copy(&src->security_options, &src->allocator, &dst->security_options);
+    rmw_security_options_copy(&src->security_options, &src->allocator, &tmp.security_options);
   if (ret != RMW_RET_OK) {
     src->allocator.deallocate(tmp.enclave, src->allocator.state);
     return ret;

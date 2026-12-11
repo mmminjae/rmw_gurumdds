@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "rcutils/filesystem.h"
 #include "rmw/impl/cpp/key_value.hpp"
 
 #include "rmw_gurumdds_cpp/gid.hpp"
@@ -27,6 +28,81 @@ using rmw_dds_common::msg::ParticipantEntitiesInfo;
 
 namespace rmw_gurumdds_cpp
 {
+static bool
+get_security_file_paths(const char * const security_root_path, dds_PropertySeq * props)
+{
+  static const char * const prop_keys[] {
+    "dds.sec.auth.identity_ca",
+    "dds.sec.auth.identity_certificate",
+    "dds.sec.auth.private_key",
+    "dds.sec.access.permissions_ca",
+    "dds.sec.access.governance",
+    "dds.sec.access.permissions"
+  };
+
+  static const char * const file_names[] {
+    "identity_ca.cert.pem", "cert.pem", "key.pem",
+    "permissions_ca.cert.pem", "governance.p7s", "permissions.p7s"
+  };
+
+  constexpr size_t file_names_count = sizeof(file_names) / sizeof(*file_names);
+  bool succeed = true;
+  for (size_t i = 0; succeed && i < file_names_count; ++i) {
+    rcutils_allocator_t allocator = rcutils_get_default_allocator();
+    char * file_path = rcutils_join_path(security_root_path, file_names[i], allocator);
+    if (file_path == nullptr) {
+      succeed = false;
+      break;
+    }
+
+    dds_Property_t * prop = nullptr;
+    do {
+      if (!rcutils_is_readable(file_path)) {
+        succeed = false;
+        break;
+      }
+
+      const std::string value = std::string("file:") + file_path;
+      prop = static_cast<dds_Property_t *>(dds_malloc(sizeof(dds_Property_t)));
+      if (prop == nullptr) {
+        succeed = false;
+        break;
+      }
+
+      prop->propagate = false;
+      prop->name = dds_strdup(prop_keys[i]);
+      prop->value = dds_strdup(value.c_str());
+      if (prop->name == nullptr || prop->value == nullptr) {
+        succeed = false;
+        break;
+      }
+
+      if (!dds_PropertySeq_add(props, prop)) {
+        succeed = false;
+        break;
+      }
+      prop = nullptr;
+    } while (false);
+
+    allocator.deallocate(file_path, allocator.state);
+    if (succeed || prop == nullptr) {
+      continue;
+    }
+
+    if (prop->name != nullptr) {
+      dds_free(prop->name);
+    }
+
+    if (prop->value != nullptr) {
+      dds_free(prop->value);
+    }
+
+    dds_free(prop);
+  }
+
+  return succeed;
+}
+
 static inline std::map<std::string, std::vector<uint8_t>>
 parse_map(uint8_t * const data, const uint32_t data_len)
 {
@@ -297,8 +373,8 @@ rmw_context_impl_s::initialize_participant(
   const char * node_namespace,
   const bool localhost_only)
 {
-  dds_PublisherQos publisher_qos;
-  dds_SubscriberQos subscriber_qos;
+  dds_PublisherQos publisher_qos{};
+  dds_SubscriberQos subscriber_qos{};
   rmw_context_impl_s * const ctx = this;
 
   auto scope_exit_dp_finalize = rcpputils::make_scope_exit(
@@ -344,6 +420,9 @@ rmw_context_impl_s::initialize_participant(
     return RMW_RET_ERROR;
   }
 
+  auto finalize_participant_qos = rcpputils::make_scope_exit(
+    [&participant_qos]() {dds_DomainParticipantQos_finalize(&participant_qos);});
+
   std::string node_user_data;
   node_user_data.reserve(256);
   node_user_data += "name=";
@@ -366,6 +445,27 @@ rmw_context_impl_s::initialize_participant(
   participant_qos.user_data.size = node_user_data.size();
   std::memset(participant_qos.user_data.value, 0, sizeof(participant_qos.user_data.value));
   std::memcpy(participant_qos.user_data.value, node_user_data.c_str(), node_user_data.size());
+
+  if (base->options.security_options.security_root_path != nullptr) {
+    dds_PropertySeq * props = dds_PropertySeq_create(10);
+    if (props == nullptr) {
+      RMW_SET_ERROR_MSG("failed to allocate security properties");
+      return RMW_RET_BAD_ALLOC;
+    }
+    if (!rmw_gurumdds_cpp::get_security_file_paths(
+        base->options.security_options.security_root_path, props))
+    {
+      dds_PropertySeq_delete(props);
+      if (base->options.security_options.enforce_security == RMW_SECURITY_ENFORCEMENT_ENFORCE) {
+        RMW_SET_ERROR_MSG("failed to find all security files!");
+
+        return RMW_RET_ERROR;
+      }
+    } else {
+      dds_PropertySeq_delete(participant_qos.property.value);
+      participant_qos.property.value = props;
+    }
+  }
 
   std::string static_discovery_id;
   static_discovery_id += node_namespace;
